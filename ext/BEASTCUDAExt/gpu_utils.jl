@@ -15,7 +15,11 @@ function launch_gpu_kernel!(gpu_kernel, args...; gpu_blocksize, problem_size)
     return
 end
 
-function resolve_gpu_quadstrat(quadstrat, operator, test_space, trial_space)
+# With `test_refines_trial=true` a test mesh that refines the trial mesh is
+# accepted for `DoubleNumQStrat`; the caller then integrates touching element
+# pairs on the children of the trial element, as `TestRefinesTrialQStrat` does.
+function resolve_gpu_quadstrat(quadstrat, operator, test_space, trial_space;
+    test_refines_trial=false)
     for space in (test_space, trial_space)
         mesh = geometry(space)
         element = chart(mesh, first(mesh))
@@ -27,11 +31,13 @@ function resolve_gpu_quadstrat(quadstrat, operator, test_space, trial_space)
 
     strategy = quadstrat(operator, test_space, trial_space)
 
-    if CompScienceMeshes.refines(geometry(test_space), geometry(trial_space)) ||
-        CompScienceMeshes.refines(geometry(trial_space), geometry(test_space))
+    if CompScienceMeshes.refines(geometry(trial_space), geometry(test_space)) ||
+        (CompScienceMeshes.refines(geometry(test_space), geometry(trial_space)) &&
+            !(test_refines_trial && strategy isa BEAST.DoubleNumQStrat))
         throw(ArgumentError(
-            "GPU assembly does not support test and trial meshes in a " *
-            "refinement relation"))
+            "GPU assembly supports test and trial meshes in a refinement " *
+            "relation only for a test mesh refining the trial mesh, with " *
+            "DoubleNumQStrat, in dense assembly"))
     end
 
     strategy isa Union{BEAST.DoubleNumQStrat,BEAST.DoubleNumSauterQstrat} ||

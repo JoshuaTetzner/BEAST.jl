@@ -45,6 +45,47 @@
     @test isapprox(gpu, cpu; atol=1.0e-10, rtol=1.0e-10)
 end
 
+@testitem "GPU dense assembly with a refined test mesh" tags=[:gpu] begin
+    using CUDA
+    using CompScienceMeshes
+    using Test
+
+    @test CUDA.functional()
+    CUDA.device!(parse(Int, get(ENV, "BEAST_GPU_DEVICE", "0")))
+
+    extension = Base.get_extension(BEAST, :BEASTCUDAExt)
+    sphere = readmesh(joinpath(@__DIR__, "..", "assets", "sphere5.in");
+        T=Float64)
+    trial_space = raviartthomas(sphere)
+    test_space = buffachristiansen(sphere)
+    @test CompScienceMeshes.refines(geometry(test_space), geometry(trial_space))
+    quadrature = BEAST.DoubleNumQStrat(2, 3)
+    tiling = extension.TilingStrategy(
+        extension.EqualTiling(2), extension.EqualTiling(3))
+
+    # MFIE and EFIE operators on BC x RT; touching element pairs are
+    # integrated on the children of the trial element, as on the CPU.
+    for operator in (Maxwell3D.doublelayer(wavenumber=1.0),
+        Maxwell3D.singlelayer(wavenumber=1.0))
+
+        cpu = assemble(operator, test_space, trial_space;
+            threading=:single, quadstrat=quadrature)
+        gpu = assemble(operator, test_space, trial_space;
+            threading=:gpu, quadstrat=quadrature)
+        @test isapprox(gpu, cpu; atol=1.0e-10, rtol=1.0e-10)
+
+        gpu = assemble(operator, test_space, trial_space;
+            threading=:gpu, quadstrat=quadrature,
+            tilingstrat=tiling, nstreams=2)
+        @test isapprox(gpu, cpu; atol=1.0e-10, rtol=1.0e-10)
+    end
+
+    # A trial mesh refining the test mesh is not supported yet.
+    operator = Maxwell3D.doublelayer(wavenumber=1.0)
+    @test_throws ArgumentError assemble(operator, trial_space, test_space;
+        threading=:gpu, quadstrat=quadrature)
+end
+
 @testitem "GPU mesh validation" tags=[:gpu] begin
     using CUDA
     using CompScienceMeshes

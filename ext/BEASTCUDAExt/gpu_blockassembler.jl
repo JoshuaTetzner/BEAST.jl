@@ -1,6 +1,7 @@
-struct GPUBlockSpaceData{S,E,Q,V,T}
+struct GPUBlockSpaceData{S,E,H,Q,V,T}
     space::S
     elements::E
+    host_elements::H  # for the touching element pairs of a block
     quadrule::Q
     shapes::V
     num_shapes::Int
@@ -34,7 +35,8 @@ function GPUBlockSpaceData(space::Space, quadrule, ::Type{T};
         refspace(space), quadrule_d; gpu_blocksize=(64, 4),
         problem_size=(length(elements), length(quadrule_d)))
     num_shapes = numfunctions(refspace(space), domain(first(elements)))
-    return GPUBlockSpaceData(space, elements_d, quadrule_d, shapes_d, num_shapes, T)
+    return GPUBlockSpaceData(
+        space, elements_d, elements, quadrule_d, shapes_d, num_shapes, T)
 end
 
 function block_assemblydata_gpu(data::GPUBlockSpaceData, ids, element_ids)
@@ -64,7 +66,7 @@ function active_block_data(data::GPUBlockSpaceData, ids)
     shapes = data.shapes[element_ids_d, :]
     assembly_data = block_assemblydata_gpu(data, ids, element_ids)
 
-    return elements, assembly_data, data.quadrule, shapes
+    return elements, assembly_data, data.quadrule, shapes, element_ids
 end
 
 function gpu_blockassembler(operator::IntegralOperator,
@@ -107,10 +109,18 @@ function (assembler::GPUBlockAssembler)(block, test_ids, trial_ids)
     CUDA.device!(assembler.device)
     test_ids = collect(Int, test_ids)
     trial_ids = collect(Int, trial_ids)
-    test_elements, test_assembly, test_quadrule, test_shapes =
+    test_elements, test_assembly, test_quadrule, test_shapes, test_element_ids =
         active_block_data(assembler.test_data, test_ids)
-    trial_elements, trial_assembly, trial_quadrule, trial_shapes =
+    trial_elements, trial_assembly, trial_quadrule, trial_shapes, trial_element_ids =
         active_block_data(assembler.trial_data, trial_ids)
+
+    touching_pairs = nothing
+    if !isnothing(assembler.singular_rules)
+        test_hosts = assembler.test_data.host_elements[test_element_ids]
+        trial_hosts = assembler.trial_data.host_elements[trial_element_ids]
+        touching_pairs = map(CuArray, only(gpu_touching_pairs(
+            test_hosts, [eachindex(test_hosts)], trial_hosts, [eachindex(trial_hosts)])))
+    end
 
     matrix = assemblechunk_body_gpu_device!(assembler.operator,
         refspace(assembler.test_space),
@@ -119,7 +129,7 @@ function (assembler::GPUBlockAssembler)(block, test_ids, trial_ids)
         trial_elements, trial_assembly, trial_quadrule, trial_shapes,
         assembler.quadstrat;
         gpu_blocksize=assembler.gpu_blocksize,
-        singular_rules=assembler.singular_rules)
+        singular_rules=assembler.singular_rules, touching_pairs)
     copyto!(block, matrix)
 
     return block
