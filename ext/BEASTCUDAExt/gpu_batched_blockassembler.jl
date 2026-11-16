@@ -91,30 +91,7 @@ function gpu_batched_integrate_sauterschwab!(zstage, operator,
     return nothing
 end
 
-# Touching pairs `pair_indices` of a test mesh refining the trial mesh,
-# integrated on the children of the trial element (see `gpu_refined_integral`).
-function gpu_batched_integrate_refined!(zstage, operator,
-    pair_indices, num_pairs, pair_offsets, test_offsets, trial_offsets,
-    test_elements, trial_elements, num_blocks,
-    all_test_elements::CuDeviceVector{S}, all_trial_elements, test_shapes,
-    child_elements, child_shapes, child_restrictions, num_children,
-    test_local_space, trial_local_space, test_quadrule, trial_quadrule) where S
-
-    index = (blockIdx().x - 1) * blockDim().x + threadIdx().x
-    if index <= num_pairs
-        pair = pair_indices[index]
-        test_index, trial_index = batched_pair_elements(pair, pair_offsets,
-            test_offsets, trial_offsets, test_elements, trial_elements, num_blocks)
-        z = gpu_refined_integral(operator, all_test_elements[test_index],
-            all_trial_elements[trial_index], view(test_shapes, test_index, :),
-            trial_index, child_elements, child_shapes, child_restrictions,
-            num_children, test_local_space, trial_local_space,
-            test_quadrule, trial_quadrule, eltype(zstage))
-        batched_store!(zstage, pair, z)
-    end
-
-    return nothing
-end
+@inline gpu_batched_child_store!(zstage, pair, _, z) = batched_store!(zstage, pair, z)
 
 function gpu_batched_project!(output, total_cells,
     cell_offsets, row_offsets, column_offsets,
@@ -342,10 +319,10 @@ function gpu_batched_blockassemble_chunk!(blocks, assembler::GPUBlockAssembler,
 
     if !isnothing(assembler.singular_rules) || !isnothing(assembler.refinement)
         touching_pairs = batched_touching_pairs(assembler, worklist)
-        for (hits, pairs) in enumerate(touching_pairs)
-            isempty(pairs) && continue
-            pairs = CuArray(pairs)
-            if isnothing(assembler.refinement)
+        if isnothing(assembler.refinement)
+            for (hits, pairs) in enumerate(touching_pairs)
+                isempty(pairs) && continue
+                pairs = CuArray(pairs)
                 launch_gpu_kernel!(gpu_batched_integrate_sauterschwab!, zstage,
                     assembler.operator, pairs, length(pairs),
                     pair_offsets, test_offsets, trial_offsets,
@@ -354,20 +331,25 @@ function gpu_batched_blockassemble_chunk!(blocks, assembler::GPUBlockAssembler,
                     refspace(assembler.test_space), refspace(assembler.trial_space),
                     assembler.singular_rules[hits];
                     gpu_blocksize=128, problem_size=length(pairs))
-            else
-                (; child_elements, child_shapes, child_restrictions,
-                    num_children) = assembler.refinement
-                launch_gpu_kernel!(gpu_batched_integrate_refined!, zstage,
-                    assembler.operator, pairs, length(pairs),
-                    pair_offsets, test_offsets, trial_offsets,
-                    test_elements, trial_elements, worklist.num_blocks,
-                    assembler.test_data.elements, assembler.trial_data.elements,
-                    assembler.test_data.shapes,
-                    child_elements, child_shapes, child_restrictions, num_children,
-                    refspace(assembler.test_space), refspace(assembler.trial_space),
-                    assembler.test_data.quadrule, assembler.trial_data.quadrule;
-                    gpu_blocksize=128, problem_size=length(pairs))
             end
+        else
+            pairs = reduce(vcat, touching_pairs)
+            elements = [batched_pair_elements(pair, worklist.pair_offsets,
+                worklist.test_offsets, worklist.trial_offsets,
+                worklist.test_elements, worklist.trial_elements, worklist.num_blocks)
+                for pair in pairs]
+            items = gpu_child_items(pairs, first.(elements), last.(elements),
+                assembler.test_data.host_elements,
+                assembler.refinement.host_child_elements,
+                assembler.refinement.num_children,
+                !isnothing(assembler.singular_rules))
+            gpu_refined_overwrite!(zstage, gpu_batched_child_store!, 0,
+                assembler.operator, assembler.test_data.elements,
+                assembler.test_data.shapes, assembler.refinement, items,
+                assembler.singular_rules, num_test_shapes, num_trial_shapes,
+                refspace(assembler.test_space), refspace(assembler.trial_space),
+                assembler.test_data.quadrule, assembler.trial_data.quadrule;
+                gpu_blocksize=128)
         end
     end
 

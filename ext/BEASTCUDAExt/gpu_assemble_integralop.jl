@@ -233,72 +233,16 @@ function gpu_momintegral_sauterschwab!(zlocal, operator, num_pairs, pairs,
     return nothing
 end
 
-# Touching pairs of a test mesh refining the trial mesh, as
-# `BEAST.TestRefinesTrialQRule`: the test element is integrated against every
-# child of the trial element, and the child shapes are mapped back to the trial
-# shapes by the restriction `Q` of that child, `z[i,j] += zchild[i,k] Q[j,k]`.
-# The children of trial element `trial_index` are `num_children` consecutive
-# entries of the child data.
-@inline function gpu_refined_integral(operator, test_element, trial_element,
-    test_values, trial_index, child_elements, child_shapes, child_restrictions,
-    num_children, test_local_space, trial_local_space, test_quadrule,
-    trial_quadrule, ::Type{T}) where T
-
-    num_test_shapes = numfunctions(test_local_space, domain(test_element))
-    num_trial_shapes = numfunctions(trial_local_space, domain(trial_element))
-    z = zeros(SMatrix{num_test_shapes,num_trial_shapes,T})
-    for child in 1:num_children
-        child_index = num_children * (trial_index - 1) + child
-        child_element = child_elements[child_index]
-        integrand = BEAST.Integrand(operator, test_local_space,
-            trial_local_space, test_element, child_element)
-        zchild = gpu_doublenum_integral(integrand,
-            test_element, child_element, test_values,
-            view(child_shapes, child_index, :),
-            test_local_space, trial_local_space,
-            test_quadrule, trial_quadrule, T)
-        z += zchild * transpose(child_restrictions[child_index])
-    end
-    return z
-end
-
-function gpu_momintegral_doublenum_refined!(zlocal, operator, num_pairs, pairs,
-    test_elements, trial_elements, test_shapes,
-    child_elements, child_shapes, child_restrictions, num_children,
-    test_local_space, trial_local_space, test_quadrule, trial_quadrule)
-
-    pair_index = (blockIdx().x - 1) * blockDim().x + threadIdx().x
-    if pair_index <= num_pairs
-        num_test_elements = length(test_elements)
-        pair = pairs[pair_index]
-        test_index = mod(pair - 1, num_test_elements) + 1
-        trial_index = div(pair - 1, num_test_elements) + 1
-
-        test_element = test_elements[test_index]
-        trial_element = trial_elements[trial_index]
-        num_test_shapes = numfunctions(test_local_space, domain(test_element))
-        num_trial_shapes = numfunctions(trial_local_space, domain(trial_element))
-        z = gpu_refined_integral(operator, test_element, trial_element,
-            view(test_shapes, test_index, :), trial_index,
-            child_elements, child_shapes, child_restrictions, num_children,
-            test_local_space, trial_local_space, test_quadrule, trial_quadrule,
-            eltype(zlocal))
-
-        test_offset = num_test_shapes * (test_index - 1)
-        trial_offset = num_trial_shapes * (trial_index - 1)
-        for trial_shape in 1:num_trial_shapes
-            for test_shape in 1:num_test_shapes
-                zlocal[test_offset + test_shape, trial_offset + trial_shape] =
-                    z[test_shape, trial_shape]
-            end
-        end
-    end
-
-    return nothing
-end
+# A test mesh refining the trial mesh, as `BEAST.TestRefinesTrialQRule`: a
+# touching pair is integrated against every child of the trial element, with
+# the rule the conforming strategy picks for that child pair, and the child
+# shapes are mapped back to the trial shapes by the restriction `Q` of the
+# child, `z[i,j] += zchild[i,k] Q[j,k]`. The (pair, child) items are classified
+# on the host, so every rule runs in its own launch.
 
 # Children of the trial elements `tile` in the refined test mesh, the trial
-# shapes on them and their restrictions, built as in `TestRefinesTrialQRule`.
+# shapes on them and their restrictions. The children of trial element `e` of
+# the tile are entries `num_children * (e - 1) .+ (1:num_children)`.
 function gpu_refinement_data(test_functions, trial_functions, trial_elements,
     tile, quadrule, shape_type)
 
@@ -310,7 +254,7 @@ function gpu_refinement_data(test_functions, trial_functions, trial_elements,
     num_shapes = numfunctions(local_space, domain(first(elements)))
     C = coordtype(first(elements))
 
-    child_elements = Vector{eltype(elements)}(undef, num_children * length(tile))
+    host_child_elements = Vector{eltype(elements)}(undef, num_children * length(tile))
     restrictions = Vector{SMatrix{num_shapes,num_shapes,C,num_shapes^2}}(
         undef, num_children * length(tile))
     Q = zeros(C, num_shapes, num_shapes)
@@ -325,12 +269,12 @@ function gpu_refinement_data(test_functions, trial_functions, trial_elements,
                 child_chart.vertices))
             BEAST.restrict!(Q, local_space, parent_chart, child_chart, overlap)
             index = num_children * (element - 1) + k
-            child_elements[index] = child_chart
+            host_child_elements[index] = child_chart
             restrictions[index] = SMatrix{num_shapes,num_shapes,C}(Q)
         end
     end
 
-    child_elements = CuArray(child_elements)
+    child_elements = CuArray(host_child_elements)
     child_shapes = CuArray{shape_type}(
         undef, length(child_elements), length(quadrule))
     launch_gpu_kernel!(gpu_shapefunction_eval!,
@@ -339,7 +283,147 @@ function gpu_refinement_data(test_functions, trial_functions, trial_elements,
         problem_size=(length(child_elements), length(quadrule)))
 
     return (; child_elements, child_shapes,
-        child_restrictions=CuArray(restrictions), num_children)
+        child_restrictions=CuArray(restrictions), num_children, host_child_elements)
+end
+
+# The (pair, child) items of the touching `pairs`, with the test element
+# `test_indices[p]` and trial element `trial_indices[p]` of pair `p`: item
+# `num_children * (p - 1) + k` is child `k`. `classes[hits + 1]` lists the items
+# by vertices shared with their child, all double-numerical unless `singular`.
+function gpu_child_items(pairs, test_indices, trial_indices, test_hosts,
+    host_child_elements, num_children, singular)
+
+    num_items = num_children * length(pairs)
+    item_tests = Vector{Int}(undef, num_items)
+    item_children = Vector{Int}(undef, num_items)
+    classes = ntuple(_ -> Int[], 4)
+    for p in eachindex(pairs)
+        test, trial = test_indices[p], trial_indices[p]
+        for k in 1:num_children
+            item = num_children * (p - 1) + k
+            child = num_children * (trial - 1) + k
+            item_tests[item] = test
+            item_children[item] = child
+            hits = singular ?
+                BEAST._numhits(test_hosts[test], host_child_elements[child]) : 0
+            push!(classes[hits + 1], item)
+        end
+    end
+    return (; pairs=CuArray(pairs), item_tests=CuArray(item_tests),
+        item_children=CuArray(item_children), classes=map(CuArray, classes))
+end
+
+# Child items of touching `pairs` numbered `(trial - 1) * num_test_elements +
+# test` within a tile or block.
+function gpu_child_items(pairs, num_test_elements::Integer, test_hosts,
+    host_child_elements, num_children, singular)
+
+    return gpu_child_items(pairs,
+        [mod(pair - 1, num_test_elements) + 1 for pair in pairs],
+        [div(pair - 1, num_test_elements) + 1 for pair in pairs],
+        test_hosts, host_child_elements, num_children, singular)
+end
+
+function gpu_child_doublenum!(zchild, operator, items, num_items,
+    item_tests, item_children, test_elements, test_shapes,
+    child_elements, child_shapes, test_local_space, trial_local_space,
+    test_quadrule, trial_quadrule)
+
+    index = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if index <= num_items
+        item = items[index]
+        test, child = item_tests[item], item_children[item]
+        test_element = test_elements[test]
+        child_element = child_elements[child]
+        integrand = BEAST.Integrand(operator, test_local_space,
+            trial_local_space, test_element, child_element)
+        zchild[item] = gpu_doublenum_integral(integrand,
+            test_element, child_element,
+            view(test_shapes, test, :), view(child_shapes, child, :),
+            test_local_space, trial_local_space, test_quadrule, trial_quadrule,
+            eltype(eltype(zchild)))
+    end
+    return nothing
+end
+
+function gpu_child_sauterschwab!(zchild, operator, items, num_items,
+    item_tests, item_children, test_elements, child_elements,
+    test_local_space, trial_local_space, strategy)
+
+    index = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if index <= num_items
+        item = items[index]
+        test_element = test_elements[item_tests[item]]
+        child_element = child_elements[item_children[item]]
+        integrand = BEAST.Integrand(operator, test_local_space,
+            trial_local_space, test_element, child_element)
+        zchild[item] = gpu_sauterschwab_integral(integrand,
+            test_element, child_element, strategy)
+    end
+    return nothing
+end
+
+# Sum the children of every touching pair and write it with `store`.
+function gpu_child_contract!(target, store, num_test_elements, pairs, num_pairs,
+    zchild, item_children, child_restrictions, num_children)
+
+    index = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if index <= num_pairs
+        z = zero(eltype(zchild))
+        for k in 1:num_children
+            item = num_children * (index - 1) + k
+            z += zchild[item] * transpose(child_restrictions[item_children[item]])
+        end
+        store(target, pairs[index], num_test_elements, z)
+    end
+    return nothing
+end
+
+@inline function gpu_dense_store!(zlocal, pair, num_test_elements,
+    z::SMatrix{M,N}) where {M,N}
+
+    test_offset = M * mod(pair - 1, num_test_elements)
+    trial_offset = N * div(pair - 1, num_test_elements)
+    for trial_shape in 1:N
+        for test_shape in 1:M
+            zlocal[test_offset + test_shape, trial_offset + trial_shape] =
+                z[test_shape, trial_shape]
+        end
+    end
+    return nothing
+end
+
+# Overwrite the touching pairs of `items` (see `gpu_child_items`) in `target`.
+function gpu_refined_overwrite!(target, store, num_test_elements, operator,
+    test_elements, test_shapes, refinement, items, singular_rules,
+    num_test_shapes, num_trial_shapes, test_local_space, trial_local_space,
+    test_quadrule, trial_quadrule; gpu_blocksize)
+
+    (; child_elements, child_shapes, child_restrictions, num_children) = refinement
+    (; pairs, item_tests, item_children, classes) = items
+    isempty(pairs) && return target
+
+    T = eltype(target)
+    zchild = CuArray{SMatrix{num_test_shapes,num_trial_shapes,T,
+        num_test_shapes * num_trial_shapes}}(undef, length(item_tests))
+    launch_gpu_kernel!(gpu_child_doublenum!, zchild, operator,
+        classes[1], length(classes[1]), item_tests, item_children,
+        test_elements, test_shapes, child_elements, child_shapes,
+        test_local_space, trial_local_space, test_quadrule, trial_quadrule;
+        gpu_blocksize, problem_size=length(classes[1]))
+    if !isnothing(singular_rules)
+        for (strategy, class) in zip(singular_rules, classes[2:4])
+            launch_gpu_kernel!(gpu_child_sauterschwab!, zchild, operator,
+                class, length(class), item_tests, item_children,
+                test_elements, child_elements,
+                test_local_space, trial_local_space, strategy;
+                gpu_blocksize, problem_size=length(class))
+        end
+    end
+    launch_gpu_kernel!(gpu_child_contract!, target, store, num_test_elements,
+        pairs, length(pairs), zchild, item_children, child_restrictions,
+        num_children; gpu_blocksize, problem_size=length(pairs))
+    return target
 end
 
 # Touching element pairs of each test and trial tile, as tile-local pair indices
@@ -425,10 +509,11 @@ function assemble_primer_gpu(functions::Space, elements, assembly_data,
     return local_to_global, (elements, assembly_data), (quadrule_d, shape_values)
 end
 
-# All element pairs are integrated double-numerically; the few touching pairs,
-# `touching_pairs[hits]` by number of shared vertices, are then integrated again
-# and overwrite their entries: on the children of the trial element if the test
-# mesh refines the trial mesh (`refinement`), by Sauter-Schwab otherwise.
+# All element pairs are integrated double-numerically; the few touching pairs
+# are then integrated again and overwrite their entries. `touching_pairs` holds
+# the pairs by number of shared vertices for Sauter-Schwab on conforming
+# meshes, or the child items (see `gpu_child_items`) if the test mesh refines
+# the trial mesh (`refinement`).
 function gpu_zlocal_doublenum(operator,
     test_local_space, test_elements, test_assembly, test_quadrule, test_shapes,
     trial_local_space, trial_elements, trial_assembly, trial_quadrule, trial_shapes;
@@ -461,7 +546,7 @@ end
 function assemblechunk_body_gpu_device!(operator::IntegralOperator,
     test_local_space, test_elements, test_assembly, test_quadrule, test_shapes,
     trial_local_space, trial_elements, trial_assembly, trial_quadrule, trial_shapes,
-    quadstrat::BEAST.DoubleNumQStrat;
+    quadstrat::Union{BEAST.DoubleNumQStrat,BEAST.DoubleNumSauterQstrat};
     gpu_blocksize, singular_rules=nothing, refinement=nothing,
     touching_pairs=nothing)
 
@@ -470,46 +555,26 @@ function assemblechunk_body_gpu_device!(operator::IntegralOperator,
         trial_local_space, trial_elements, trial_assembly, trial_quadrule, trial_shapes;
         gpu_blocksize)
 
-    if !isnothing(refinement)
-        (; child_elements, child_shapes, child_restrictions, num_children) = refinement
-        for pairs in touching_pairs
-            launch_gpu_kernel!(gpu_momintegral_doublenum_refined!, zlocal, operator,
-                length(pairs), pairs,
-                test_elements, trial_elements, test_shapes,
-                child_elements, child_shapes, child_restrictions, num_children,
-                test_local_space, trial_local_space, test_quadrule, trial_quadrule;
-                gpu_blocksize=gpu_blocksize, problem_size=length(pairs))
-        end
-    end
-
-    return gpu_project_zlocal(zlocal, test_assembly, trial_assembly)
-end
-
-function assemblechunk_body_gpu_device!(operator::IntegralOperator,
-    test_local_space, test_elements, test_assembly, test_quadrule, test_shapes,
-    trial_local_space, trial_elements, trial_assembly, trial_quadrule, trial_shapes,
-    quadstrat::BEAST.DoubleNumSauterQstrat;
-    gpu_blocksize, singular_rules=nothing, refinement=nothing,
-    touching_pairs)
-
-    isnothing(refinement) || throw(ArgumentError(
-        "GPU assembly on refined meshes supports only DoubleNumQStrat"))
-
-    zlocal = gpu_zlocal_doublenum(operator,
-        test_local_space, test_elements, test_assembly, test_quadrule, test_shapes,
-        trial_local_space, trial_elements, trial_assembly, trial_quadrule, trial_shapes;
-        gpu_blocksize)
-
-    if isnothing(singular_rules)
+    if quadstrat isa BEAST.DoubleNumSauterQstrat && isnothing(singular_rules)
         coordinate_type = coordtype(eltype(test_elements))
         singular_rules = gpu_sauterschwab_rules(quadstrat, coordinate_type)
     end
-    for (pairs, strategy) in zip(touching_pairs, singular_rules)
-        launch_gpu_kernel!(gpu_momintegral_sauterschwab!, zlocal, operator,
-            length(pairs), pairs,
-            test_elements, trial_elements, test_local_space, trial_local_space,
-            strategy;
-            gpu_blocksize=gpu_blocksize, problem_size=length(pairs))
+    if !isnothing(refinement)
+        gpu_refined_overwrite!(zlocal, gpu_dense_store!, length(test_elements),
+            operator, test_elements, test_shapes, refinement, touching_pairs,
+            singular_rules,
+            div(size(test_assembly, 2), length(test_elements)),
+            div(size(trial_assembly, 2), length(trial_elements)),
+            test_local_space, trial_local_space, test_quadrule, trial_quadrule;
+            gpu_blocksize)
+    elseif !isnothing(singular_rules)
+        for (pairs, strategy) in zip(touching_pairs, singular_rules)
+            launch_gpu_kernel!(gpu_momintegral_sauterschwab!, zlocal, operator,
+                length(pairs), pairs,
+                test_elements, trial_elements, test_local_space, trial_local_space,
+                strategy;
+                gpu_blocksize=gpu_blocksize, problem_size=length(pairs))
+        end
     end
 
     return gpu_project_zlocal(zlocal, test_assembly, trial_assembly)
@@ -535,7 +600,7 @@ struct GPUDenseAssemblyData{D,X,Y,R,F,P}
     trial_data::Y
     singular_rules::R
     refinement::F  # children per trial tile if the test mesh refines the trial mesh
-    touching_pairs::P  # per test and trial tile, for Sauter-Schwab or refinement
+    touching_pairs::P  # per test and trial tile: pairs by shared vertices, or child items
 end
 
 function gpu_dense_assembly_data(device,
@@ -575,8 +640,13 @@ function gpu_dense_assembly_data(device,
 
     touching_pairs = nothing
     if !isnothing(singular_rules) || !isnothing(refinement)
-        touching_pairs = map(pairs -> map(CuArray, pairs), gpu_touching_pairs(
-            test_elements, test_tiles, trial_elements, trial_tiles))
+        pairs = gpu_touching_pairs(test_elements, test_tiles, trial_elements, trial_tiles)
+        touching_pairs = isnothing(refinement) ? map(lists -> map(CuArray, lists), pairs) :
+            [gpu_child_items(reduce(vcat, pairs[test_tile, trial_tile]),
+                length(test_tiles[test_tile]), view(test_elements, test_tiles[test_tile]),
+                refinement[trial_tile].host_child_elements,
+                refinement[trial_tile].num_children, !isnothing(singular_rules))
+            for test_tile in eachindex(test_tiles), trial_tile in eachindex(trial_tiles)]
     end
 
     CUDA.synchronize()

@@ -59,14 +59,15 @@ end
     trial_space = raviartthomas(sphere)
     test_space = buffachristiansen(sphere)
     @test CompScienceMeshes.refines(geometry(test_space), geometry(trial_space))
-    quadrature = BEAST.DoubleNumQStrat(2, 3)
     tiling = extension.TilingStrategy(
         extension.EqualTiling(2), extension.EqualTiling(3))
 
     # MFIE and EFIE operators on BC x RT; touching element pairs are
     # integrated on the children of the trial element, as on the CPU.
-    for operator in (Maxwell3D.doublelayer(wavenumber=1.0),
-        Maxwell3D.singlelayer(wavenumber=1.0))
+    for quadrature in (BEAST.DoubleNumQStrat(2, 3),
+            BEAST.DoubleNumSauterQstrat(2, 3, 3, 3, 3, 3)),
+        operator in (Maxwell3D.doublelayer(wavenumber=1.0),
+            Maxwell3D.singlelayer(wavenumber=1.0))
 
         cpu = assemble(operator, test_space, trial_space;
             threading=:single, quadstrat=quadrature)
@@ -83,7 +84,7 @@ end
     # A trial mesh refining the test mesh is not supported yet.
     operator = Maxwell3D.doublelayer(wavenumber=1.0)
     @test_throws ArgumentError assemble(operator, trial_space, test_space;
-        threading=:gpu, quadstrat=quadrature)
+        threading=:gpu, quadstrat=BEAST.DoubleNumQStrat(2, 3))
 end
 
 @testitem "GPU mesh validation" tags=[:gpu] begin
@@ -102,10 +103,10 @@ end
     operator = Helmholtz3D.singlelayer(wavenumber=1.0)
     singular_quadrature = BEAST.DoubleNumSauterQstrat(2, 2, 2, 2, 2, 2)
 
-    @test_throws ArgumentError assemble(operator, refined_space, coarse_space;
+    @test_throws ArgumentError assemble(operator, coarse_space, refined_space;
         threading=:gpu, quadstrat=singular_quadrature)
     @test_throws ArgumentError extension.gpu_blockassembler(
-        operator, refined_space, coarse_space;
+        operator, coarse_space, refined_space;
         quadstrat=singular_quadrature)
 
     planar_mesh = meshrectangle(1.0, 1.0, 0.5, 2)

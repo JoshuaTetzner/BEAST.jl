@@ -227,7 +227,6 @@ end
         T=Float64)
     trial_space = raviartthomas(sphere)
     test_space = buffachristiansen(sphere)
-    quadrature = BEAST.DoubleNumQStrat(2, 3)
     num_ids = numfunctions(trial_space)
     first_ids = collect(1:40)
     last_ids = collect(num_ids - 39:num_ids)
@@ -237,8 +236,10 @@ end
 
     # MFIE and EFIE operators on BC x RT; touching element pairs are
     # integrated on the children of the trial element, as on the CPU.
-    for operator in (Maxwell3D.doublelayer(wavenumber=1.0),
-        Maxwell3D.singlelayer(wavenumber=1.0))
+    for quadrature in (BEAST.DoubleNumQStrat(2, 3),
+            BEAST.DoubleNumSauterQstrat(2, 3, 3, 3, 3, 3)),
+        operator in (Maxwell3D.doublelayer(wavenumber=1.0),
+            Maxwell3D.singlelayer(wavenumber=1.0))
 
         cpu = assemble(operator, test_space, trial_space;
             threading=:single, quadstrat=quadrature)
@@ -263,8 +264,8 @@ end
         end
     end
 
-    # Sauter-Schwab integration on refined meshes is not supported yet.
+    # A trial mesh refining the test mesh is not supported yet.
     @test_throws ArgumentError extension.gpu_blockassembler(
-        Maxwell3D.doublelayer(wavenumber=1.0), test_space, trial_space;
-        quadstrat=BEAST.DoubleNumSauterQstrat(2, 3, 2, 2, 2, 2))
+        Maxwell3D.doublelayer(wavenumber=1.0), trial_space, test_space;
+        quadstrat=BEAST.DoubleNumQStrat(2, 3))
 end

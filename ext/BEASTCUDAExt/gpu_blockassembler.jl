@@ -107,12 +107,15 @@ end
 
 # Child data of the trial elements `element_ids` of a block, in their order.
 function block_refinement(refinement, element_ids)
-    (; child_elements, child_shapes, child_restrictions, num_children) = refinement
-    children = CuArray(vec([num_children * (element - 1) + child
-        for child in 1:num_children, element in element_ids]))
-    return (; child_elements=child_elements[children],
-        child_shapes=child_shapes[children, :],
-        child_restrictions=child_restrictions[children], num_children)
+    (; child_elements, child_shapes, child_restrictions, num_children,
+        host_child_elements) = refinement
+    children = vec([num_children * (element - 1) + child
+        for child in 1:num_children, element in element_ids])
+    children_d = CuArray(children)
+    return (; child_elements=child_elements[children_d],
+        child_shapes=child_shapes[children_d, :],
+        child_restrictions=child_restrictions[children_d], num_children,
+        host_child_elements=host_child_elements[children])
 end
 
 function (assembler::GPUBlockAssembler)(block, test_ids, trial_ids)
@@ -138,8 +141,12 @@ function (assembler::GPUBlockAssembler)(block, test_ids, trial_ids)
     if !isnothing(assembler.singular_rules) || !isnothing(refinement)
         test_hosts = assembler.test_data.host_elements[test_element_ids]
         trial_hosts = assembler.trial_data.host_elements[trial_element_ids]
-        touching_pairs = map(CuArray, only(gpu_touching_pairs(
-            test_hosts, [eachindex(test_hosts)], trial_hosts, [eachindex(trial_hosts)])))
+        pairs = only(gpu_touching_pairs(
+            test_hosts, [eachindex(test_hosts)], trial_hosts, [eachindex(trial_hosts)]))
+        touching_pairs = isnothing(refinement) ? map(CuArray, pairs) :
+            gpu_child_items(reduce(vcat, pairs), length(test_hosts), test_hosts,
+                refinement.host_child_elements, refinement.num_children,
+                !isnothing(assembler.singular_rules))
     end
 
     matrix = assemblechunk_body_gpu_device!(assembler.operator,
