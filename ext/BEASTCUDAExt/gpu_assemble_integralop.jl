@@ -237,6 +237,31 @@ end
 # `BEAST.TestRefinesTrialQRule`: the test element is integrated against every
 # child of the trial element, and the child shapes are mapped back to the trial
 # shapes by the restriction `Q` of that child, `z[i,j] += zchild[i,k] Q[j,k]`.
+# The children of trial element `trial_index` are `num_children` consecutive
+# entries of the child data.
+@inline function gpu_refined_integral(operator, test_element, trial_element,
+    test_values, trial_index, child_elements, child_shapes, child_restrictions,
+    num_children, test_local_space, trial_local_space, test_quadrule,
+    trial_quadrule, ::Type{T}) where T
+
+    num_test_shapes = numfunctions(test_local_space, domain(test_element))
+    num_trial_shapes = numfunctions(trial_local_space, domain(trial_element))
+    z = zeros(SMatrix{num_test_shapes,num_trial_shapes,T})
+    for child in 1:num_children
+        child_index = num_children * (trial_index - 1) + child
+        child_element = child_elements[child_index]
+        integrand = BEAST.Integrand(operator, test_local_space,
+            trial_local_space, test_element, child_element)
+        zchild = gpu_doublenum_integral(integrand,
+            test_element, child_element, test_values,
+            view(child_shapes, child_index, :),
+            test_local_space, trial_local_space,
+            test_quadrule, trial_quadrule, T)
+        z += zchild * transpose(child_restrictions[child_index])
+    end
+    return z
+end
+
 function gpu_momintegral_doublenum_refined!(zlocal, operator, num_pairs, pairs,
     test_elements, trial_elements, test_shapes,
     child_elements, child_shapes, child_restrictions, num_children,
@@ -253,21 +278,11 @@ function gpu_momintegral_doublenum_refined!(zlocal, operator, num_pairs, pairs,
         trial_element = trial_elements[trial_index]
         num_test_shapes = numfunctions(test_local_space, domain(test_element))
         num_trial_shapes = numfunctions(trial_local_space, domain(trial_element))
-
-        z = zeros(SMatrix{num_test_shapes,num_trial_shapes,eltype(zlocal)})
-        for child in 1:num_children
-            child_index = num_children * (trial_index - 1) + child
-            child_element = child_elements[child_index]
-            integrand = BEAST.Integrand(operator, test_local_space,
-                trial_local_space, test_element, child_element)
-            zchild = gpu_doublenum_integral(integrand,
-                test_element, child_element,
-                view(test_shapes, test_index, :),
-                view(child_shapes, child_index, :),
-                test_local_space, trial_local_space,
-                test_quadrule, trial_quadrule, eltype(zlocal))
-            z += zchild * transpose(child_restrictions[child_index])
-        end
+        z = gpu_refined_integral(operator, test_element, trial_element,
+            view(test_shapes, test_index, :), trial_index,
+            child_elements, child_shapes, child_restrictions, num_children,
+            test_local_space, trial_local_space, test_quadrule, trial_quadrule,
+            eltype(zlocal))
 
         test_offset = num_test_shapes * (test_index - 1)
         trial_offset = num_trial_shapes * (trial_index - 1)
@@ -333,6 +348,9 @@ end
 # vertex coordinate, which holds within a mesh and between a mesh and its
 # refinement; each is classified with `_numhits`, as on the CPU.
 function gpu_touching_pairs(test_elements, test_tiles, trial_elements, trial_tiles)
+    pairs = [ntuple(_ -> Int[], 3) for _ in test_tiles, _ in trial_tiles]
+    (isempty(test_elements) || isempty(trial_elements)) && return pairs
+
     elements_at = Dict{eltype(first(test_elements).vertices),Vector{Int}}()
     for (test, element) in enumerate(test_elements), vertex in element.vertices
         push!(get!(Vector{Int}, elements_at, vertex), test)
@@ -342,7 +360,6 @@ function gpu_touching_pairs(test_elements, test_tiles, trial_elements, trial_til
         test_tile_of[indices] .= tile
     end
 
-    pairs = [ntuple(_ -> Int[], 3) for _ in test_tiles, _ in trial_tiles]
     candidates = Int[]
     for (trial_tile, trial_indices) in enumerate(trial_tiles)
         for (trial_local, trial) in enumerate(trial_indices)
@@ -688,8 +705,7 @@ function assemble!(operator::IntegralOperator,
     numfunctions(trial_functions) == 0 && return
 
     strategy = resolve_gpu_quadstrat(
-        quadstrat, operator, test_functions, trial_functions;
-        test_refines_trial=true)
+        quadstrat, operator, test_functions, trial_functions)
     return assemble_gpu!(operator, test_functions, trial_functions, store, strategy;
         gpu_blocksize, tilingstrat, nstreams, devices)
 end

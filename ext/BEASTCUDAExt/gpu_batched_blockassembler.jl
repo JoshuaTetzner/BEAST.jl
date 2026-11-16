@@ -14,71 +14,31 @@ using BEAST.OhMyThreads: @tasks, @set, DynamicScheduler, SerialScheduler
     return lower
 end
 
-function gpu_batched_classify!(labels, total_pairs,
-    pair_offsets, test_offsets, trial_offsets,
-    test_elements, trial_elements, num_blocks,
-    all_test_elements, all_trial_elements)
+# Global test and trial element of the batched `pair`.
+@inline function batched_pair_elements(pair, pair_offsets, test_offsets,
+    trial_offsets, test_elements, trial_elements, num_blocks)
 
-    pair = (blockIdx().x - 1) * blockDim().x + threadIdx().x
-    if pair <= total_pairs
-        block = locate_batched_block(pair, pair_offsets, num_blocks)
-        local_pair = pair - pair_offsets[block] - 1
-        num_test_elements = test_offsets[block + 1] - test_offsets[block]
-        test_local = mod(local_pair, num_test_elements)
-        trial_local = div(local_pair, num_test_elements)
-        test_index = test_elements[test_offsets[block] + test_local + 1]
-        trial_index = trial_elements[trial_offsets[block] + trial_local + 1]
-
-        labels[pair] = UInt8(BEAST._numhits(
-            all_test_elements[test_index], all_trial_elements[trial_index]))
-    end
-
-    return nothing
+    block = locate_batched_block(pair, pair_offsets, num_blocks)
+    local_pair = pair - pair_offsets[block] - 1
+    num_test_elements = test_offsets[block + 1] - test_offsets[block]
+    test_local = mod(local_pair, num_test_elements)
+    trial_local = div(local_pair, num_test_elements)
+    return test_elements[test_offsets[block] + test_local + 1],
+        trial_elements[trial_offsets[block] + trial_local + 1]
 end
 
-function gpu_batched_integrate_regular!(zstage, operator,
-    pair_indices, num_pairs, pair_offsets, test_offsets, trial_offsets,
-    test_elements, trial_elements, num_blocks,
-    all_test_elements::CuDeviceVector{S}, all_trial_elements,
-    test_shapes, trial_shapes, test_local_space, trial_local_space,
-    test_quadrule, trial_quadrule) where S
-
-    index = (blockIdx().x - 1) * blockDim().x + threadIdx().x
-    if index <= num_pairs
-        pair = pair_indices[index]
-        block = locate_batched_block(pair, pair_offsets, num_blocks)
-        local_pair = pair - pair_offsets[block] - 1
-        num_test_elements = test_offsets[block + 1] - test_offsets[block]
-        test_local = mod(local_pair, num_test_elements)
-        trial_local = div(local_pair, num_test_elements)
-        test_index = test_elements[test_offsets[block] + test_local + 1]
-        trial_index = trial_elements[trial_offsets[block] + trial_local + 1]
-
-        test_element = all_test_elements[test_index]
-        trial_element = all_trial_elements[trial_index]
-        num_test_shapes = numfunctions(test_local_space, domain(test_element))
-        num_trial_shapes = numfunctions(trial_local_space, domain(trial_element))
-        integrand = BEAST.Integrand(operator,
-            test_local_space, trial_local_space, test_element, trial_element)
-        z = gpu_doublenum_integral(integrand,
-            test_element, trial_element,
-            view(test_shapes, test_index, :),
-            view(trial_shapes, trial_index, :),
-            test_local_space, trial_local_space, test_quadrule, trial_quadrule,
-            eltype(zstage))
-
-        offset = (pair - 1) * num_test_shapes * num_trial_shapes
-        for trial_shape in 1:num_trial_shapes
-            for test_shape in 1:num_test_shapes
-                zstage[offset + (trial_shape - 1) * num_test_shapes + test_shape] =
-                    z[test_shape, trial_shape]
-            end
+@inline function batched_store!(zstage, pair, z::SMatrix{M,N}) where {M,N}
+    offset = (pair - 1) * M * N
+    for trial_shape in 1:N
+        for test_shape in 1:M
+            zstage[offset + (trial_shape - 1) * M + test_shape] =
+                z[test_shape, trial_shape]
         end
     end
-
     return nothing
 end
 
+# Every pair of the chunk, double-numerically.
 function gpu_batched_integrate_far!(zstage, operator, total_pairs,
     pair_offsets, test_offsets, trial_offsets,
     test_elements, trial_elements, num_blocks,
@@ -88,18 +48,10 @@ function gpu_batched_integrate_far!(zstage, operator, total_pairs,
 
     pair = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     if pair <= total_pairs
-        block = locate_batched_block(pair, pair_offsets, num_blocks)
-        local_pair = pair - pair_offsets[block] - 1
-        num_test_elements = test_offsets[block + 1] - test_offsets[block]
-        test_local = mod(local_pair, num_test_elements)
-        trial_local = div(local_pair, num_test_elements)
-        test_index = test_elements[test_offsets[block] + test_local + 1]
-        trial_index = trial_elements[trial_offsets[block] + trial_local + 1]
-
+        test_index, trial_index = batched_pair_elements(pair, pair_offsets,
+            test_offsets, trial_offsets, test_elements, trial_elements, num_blocks)
         test_element = all_test_elements[test_index]
         trial_element = all_trial_elements[trial_index]
-        num_test_shapes = numfunctions(test_local_space, domain(test_element))
-        num_trial_shapes = numfunctions(trial_local_space, domain(trial_element))
         integrand = BEAST.Integrand(operator,
             test_local_space, trial_local_space, test_element, trial_element)
         z = gpu_doublenum_integral(integrand,
@@ -108,64 +60,57 @@ function gpu_batched_integrate_far!(zstage, operator, total_pairs,
             view(trial_shapes, trial_index, :),
             test_local_space, trial_local_space, test_quadrule, trial_quadrule,
             eltype(zstage))
-
-        offset = (pair - 1) * num_test_shapes * num_trial_shapes
-        for trial_shape in 1:num_trial_shapes
-            for test_shape in 1:num_test_shapes
-                zstage[offset + (trial_shape - 1) * num_test_shapes + test_shape] =
-                    z[test_shape, trial_shape]
-            end
-        end
+        batched_store!(zstage, pair, z)
     end
 
     return nothing
 end
 
-function gpu_batched_integrate_singular!(zstage, operator,
-    pair_indices, labels, num_pairs,
-    pair_offsets, test_offsets, trial_offsets,
+# Touching pairs `pair_indices` with one Sauter-Schwab `strategy`, overwriting
+# their double-numerical result.
+function gpu_batched_integrate_sauterschwab!(zstage, operator,
+    pair_indices, num_pairs, pair_offsets, test_offsets, trial_offsets,
     test_elements, trial_elements, num_blocks,
     all_test_elements::CuDeviceVector{S}, all_trial_elements,
-    test_local_space, trial_local_space,
-    common_vertex, common_edge, common_face) where S
+    test_local_space, trial_local_space, strategy) where S
 
     index = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     if index <= num_pairs
         pair = pair_indices[index]
-        block = locate_batched_block(pair, pair_offsets, num_blocks)
-        local_pair = pair - pair_offsets[block] - 1
-        num_test_elements = test_offsets[block + 1] - test_offsets[block]
-        test_local = mod(local_pair, num_test_elements)
-        trial_local = div(local_pair, num_test_elements)
-        test_index = test_elements[test_offsets[block] + test_local + 1]
-        trial_index = trial_elements[trial_offsets[block] + trial_local + 1]
-
+        test_index, trial_index = batched_pair_elements(pair, pair_offsets,
+            test_offsets, trial_offsets, test_elements, trial_elements, num_blocks)
         test_element = all_test_elements[test_index]
         trial_element = all_trial_elements[trial_index]
-        num_test_shapes = numfunctions(test_local_space, domain(test_element))
-        num_trial_shapes = numfunctions(trial_local_space, domain(trial_element))
         integrand = BEAST.Integrand(operator,
             test_local_space, trial_local_space, test_element, trial_element)
+        z = gpu_sauterschwab_integral(integrand,
+            test_element, trial_element, strategy)
+        batched_store!(zstage, pair, z)
+    end
 
-        hits = labels[pair]
-        if hits == 0x01
-            z = gpu_sauterschwab_integral(integrand,
-                test_element, trial_element, common_vertex)
-        elseif hits == 0x02
-            z = gpu_sauterschwab_integral(integrand,
-                test_element, trial_element, common_edge)
-        else
-            z = gpu_sauterschwab_integral(integrand,
-                test_element, trial_element, common_face)
-        end
+    return nothing
+end
 
-        offset = (pair - 1) * num_test_shapes * num_trial_shapes
-        for trial_shape in 1:num_trial_shapes
-            for test_shape in 1:num_test_shapes
-                zstage[offset + (trial_shape - 1) * num_test_shapes + test_shape] =
-                    z[test_shape, trial_shape]
-            end
-        end
+# Touching pairs `pair_indices` of a test mesh refining the trial mesh,
+# integrated on the children of the trial element (see `gpu_refined_integral`).
+function gpu_batched_integrate_refined!(zstage, operator,
+    pair_indices, num_pairs, pair_offsets, test_offsets, trial_offsets,
+    test_elements, trial_elements, num_blocks,
+    all_test_elements::CuDeviceVector{S}, all_trial_elements, test_shapes,
+    child_elements, child_shapes, child_restrictions, num_children,
+    test_local_space, trial_local_space, test_quadrule, trial_quadrule) where S
+
+    index = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    if index <= num_pairs
+        pair = pair_indices[index]
+        test_index, trial_index = batched_pair_elements(pair, pair_offsets,
+            test_offsets, trial_offsets, test_elements, trial_elements, num_blocks)
+        z = gpu_refined_integral(operator, all_test_elements[test_index],
+            all_trial_elements[trial_index], view(test_shapes, test_index, :),
+            trial_index, child_elements, child_shapes, child_restrictions,
+            num_children, test_local_space, trial_local_space,
+            test_quadrule, trial_quadrule, eltype(zstage))
+        batched_store!(zstage, pair, z)
     end
 
     return nothing
@@ -385,45 +330,45 @@ function gpu_batched_blockassemble_chunk!(blocks, assembler::GPUBlockAssembler,
     test_elements = CuArray(worklist.test_elements)
     trial_elements = CuArray(worklist.trial_elements)
 
-    if isnothing(assembler.singular_rules)
-        launch_gpu_kernel!(gpu_batched_integrate_far!, zstage,
-            assembler.operator, total_pairs,
-            pair_offsets, test_offsets, trial_offsets,
-            test_elements, trial_elements, worklist.num_blocks,
-            assembler.test_data.elements, assembler.trial_data.elements,
-            assembler.test_data.shapes, assembler.trial_data.shapes,
-            refspace(assembler.test_space), refspace(assembler.trial_space),
-            assembler.test_data.quadrule, assembler.trial_data.quadrule;
-            gpu_blocksize=128, problem_size=total_pairs)
-    else
-        labels = CuArray{UInt8}(undef, total_pairs)
-        launch_gpu_kernel!(gpu_batched_classify!, labels, total_pairs,
-            pair_offsets, test_offsets, trial_offsets,
-            test_elements, trial_elements, worklist.num_blocks,
-            assembler.test_data.elements, assembler.trial_data.elements;
-            gpu_blocksize=128, problem_size=total_pairs)
+    launch_gpu_kernel!(gpu_batched_integrate_far!, zstage,
+        assembler.operator, total_pairs,
+        pair_offsets, test_offsets, trial_offsets,
+        test_elements, trial_elements, worklist.num_blocks,
+        assembler.test_data.elements, assembler.trial_data.elements,
+        assembler.test_data.shapes, assembler.trial_data.shapes,
+        refspace(assembler.test_space), refspace(assembler.trial_space),
+        assembler.test_data.quadrule, assembler.trial_data.quadrule;
+        gpu_blocksize=128, problem_size=total_pairs)
 
-        regular_pairs = findall(iszero, labels)
-        singular_pairs = findall(!iszero, labels)
-        launch_gpu_kernel!(gpu_batched_integrate_regular!, zstage,
-            assembler.operator, regular_pairs, length(regular_pairs),
-            pair_offsets, test_offsets, trial_offsets,
-            test_elements, trial_elements, worklist.num_blocks,
-            assembler.test_data.elements, assembler.trial_data.elements,
-            assembler.test_data.shapes, assembler.trial_data.shapes,
-            refspace(assembler.test_space), refspace(assembler.trial_space),
-            assembler.test_data.quadrule, assembler.trial_data.quadrule;
-            gpu_blocksize=128, problem_size=length(regular_pairs))
-
-        common_vertex, common_edge, common_face = assembler.singular_rules
-        launch_gpu_kernel!(gpu_batched_integrate_singular!, zstage,
-            assembler.operator, singular_pairs, labels, length(singular_pairs),
-            pair_offsets, test_offsets, trial_offsets,
-            test_elements, trial_elements, worklist.num_blocks,
-            assembler.test_data.elements, assembler.trial_data.elements,
-            refspace(assembler.test_space), refspace(assembler.trial_space),
-            common_vertex, common_edge, common_face;
-            gpu_blocksize=128, problem_size=length(singular_pairs))
+    if !isnothing(assembler.singular_rules) || !isnothing(assembler.refinement)
+        touching_pairs = batched_touching_pairs(assembler, worklist)
+        for (hits, pairs) in enumerate(touching_pairs)
+            isempty(pairs) && continue
+            pairs = CuArray(pairs)
+            if isnothing(assembler.refinement)
+                launch_gpu_kernel!(gpu_batched_integrate_sauterschwab!, zstage,
+                    assembler.operator, pairs, length(pairs),
+                    pair_offsets, test_offsets, trial_offsets,
+                    test_elements, trial_elements, worklist.num_blocks,
+                    assembler.test_data.elements, assembler.trial_data.elements,
+                    refspace(assembler.test_space), refspace(assembler.trial_space),
+                    assembler.singular_rules[hits];
+                    gpu_blocksize=128, problem_size=length(pairs))
+            else
+                (; child_elements, child_shapes, child_restrictions,
+                    num_children) = assembler.refinement
+                launch_gpu_kernel!(gpu_batched_integrate_refined!, zstage,
+                    assembler.operator, pairs, length(pairs),
+                    pair_offsets, test_offsets, trial_offsets,
+                    test_elements, trial_elements, worklist.num_blocks,
+                    assembler.test_data.elements, assembler.trial_data.elements,
+                    assembler.test_data.shapes,
+                    child_elements, child_shapes, child_restrictions, num_children,
+                    refspace(assembler.test_space), refspace(assembler.trial_space),
+                    assembler.test_data.quadrule, assembler.trial_data.quadrule;
+                    gpu_blocksize=128, problem_size=length(pairs))
+            end
+        end
     end
 
     launch_gpu_kernel!(gpu_batched_project!, output, total_cells,
@@ -442,6 +387,27 @@ function gpu_batched_blockassemble_chunk!(blocks, assembler::GPUBlockAssembler,
         gpu_blocksize=256, problem_size=total_cells)
 
     return scatter_batched_blocks!(blocks, output, worklist)
+end
+
+# Touching pairs of a chunk as batched pair indices, one list per number of
+# shared vertices (common vertex, edge, face); see `gpu_touching_pairs`.
+function batched_touching_pairs(assembler::GPUBlockAssembler, worklist)
+    per_block = Vector{NTuple{3,Vector{Int}}}(undef, worklist.num_blocks)
+    scheduler = metadata_scheduler(worklist.num_blocks)
+    @tasks for block in 1:worklist.num_blocks
+        @set scheduler = scheduler
+        test_ids = view(worklist.test_elements,
+            worklist.test_offsets[block] + 1:worklist.test_offsets[block + 1])
+        trial_ids = view(worklist.trial_elements,
+            worklist.trial_offsets[block] + 1:worklist.trial_offsets[block + 1])
+        test_hosts = view(assembler.test_data.host_elements, test_ids)
+        trial_hosts = view(assembler.trial_data.host_elements, trial_ids)
+        pairs = only(gpu_touching_pairs(test_hosts, [eachindex(test_hosts)],
+            trial_hosts, [eachindex(trial_hosts)]))
+        per_block[block] = map(p -> p .+ worklist.pair_offsets[block], pairs)
+    end
+    return ntuple(hits -> reduce(vcat, (pairs[hits] for pairs in per_block);
+        init=Int[]), 3)
 end
 
 function batched_block_elements(assembler::GPUBlockAssembler,

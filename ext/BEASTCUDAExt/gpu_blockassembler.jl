@@ -8,7 +8,7 @@ struct GPUBlockSpaceData{S,E,H,Q,V,T}
     coefficient_type::Type{T}
 end
 
-struct GPUBlockAssembler{O,X,Y,TX,TY,Q,R,D}
+struct GPUBlockAssembler{O,X,Y,TX,TY,Q,R,F,D}
     operator::O
     test_space::X
     trial_space::Y
@@ -16,6 +16,7 @@ struct GPUBlockAssembler{O,X,Y,TX,TY,Q,R,D}
     trial_data::TY
     quadstrat::Q
     singular_rules::R
+    refinement::F  # children of all trial elements if the test mesh refines them
     device::D
     gpu_blocksize::Int
 end
@@ -93,8 +94,25 @@ function gpu_blockassembler(operator::IntegralOperator,
         singular_rules = gpu_sauterschwab_rules(strategy, coordinate_type)
     end
 
-    return GPUBlockAssembler(operator, test_space, trial_space,
-        test_data, trial_data, strategy, singular_rules, device, gpu_blocksize)
+    refinement = nothing
+    if CompScienceMeshes.refines(geometry(test_space), geometry(trial_space))
+        refinement = gpu_refinement_data(test_space, trial_space,
+            trial_data.host_elements, eachindex(trial_data.host_elements),
+            trial_data.quadrule, gpu_shape_type(trial_space, trial_data.host_elements))
+    end
+
+    return GPUBlockAssembler(operator, test_space, trial_space, test_data,
+        trial_data, strategy, singular_rules, refinement, device, gpu_blocksize)
+end
+
+# Child data of the trial elements `element_ids` of a block, in their order.
+function block_refinement(refinement, element_ids)
+    (; child_elements, child_shapes, child_restrictions, num_children) = refinement
+    children = CuArray(vec([num_children * (element - 1) + child
+        for child in 1:num_children, element in element_ids]))
+    return (; child_elements=child_elements[children],
+        child_shapes=child_shapes[children, :],
+        child_restrictions=child_restrictions[children], num_children)
 end
 
 function (assembler::GPUBlockAssembler)(block, test_ids, trial_ids)
@@ -115,7 +133,9 @@ function (assembler::GPUBlockAssembler)(block, test_ids, trial_ids)
         active_block_data(assembler.trial_data, trial_ids)
 
     touching_pairs = nothing
-    if !isnothing(assembler.singular_rules)
+    refinement = isnothing(assembler.refinement) ? nothing :
+        block_refinement(assembler.refinement, trial_element_ids)
+    if !isnothing(assembler.singular_rules) || !isnothing(refinement)
         test_hosts = assembler.test_data.host_elements[test_element_ids]
         trial_hosts = assembler.trial_data.host_elements[trial_element_ids]
         touching_pairs = map(CuArray, only(gpu_touching_pairs(
@@ -129,7 +149,7 @@ function (assembler::GPUBlockAssembler)(block, test_ids, trial_ids)
         trial_elements, trial_assembly, trial_quadrule, trial_shapes,
         assembler.quadstrat;
         gpu_blocksize=assembler.gpu_blocksize,
-        singular_rules=assembler.singular_rules, touching_pairs)
+        singular_rules=assembler.singular_rules, refinement, touching_pairs)
     copyto!(block, matrix)
 
     return block

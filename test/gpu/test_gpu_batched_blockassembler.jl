@@ -213,3 +213,58 @@ end
         end
     end
 end
+
+@testitem "GPU block assembly with a refined test mesh" tags=[:gpu] begin
+    using CUDA
+    using CompScienceMeshes
+    using Test
+
+    @test CUDA.functional()
+    CUDA.device!(parse(Int, get(ENV, "BEAST_GPU_DEVICE", "0")))
+
+    extension = Base.get_extension(BEAST, :BEASTCUDAExt)
+    sphere = readmesh(joinpath(@__DIR__, "..", "assets", "sphere5.in");
+        T=Float64)
+    trial_space = raviartthomas(sphere)
+    test_space = buffachristiansen(sphere)
+    quadrature = BEAST.DoubleNumQStrat(2, 3)
+    num_ids = numfunctions(trial_space)
+    first_ids = collect(1:40)
+    last_ids = collect(num_ids - 39:num_ids)
+    all_ids = collect(1:num_ids)
+    test_ids = [first_ids, first_ids, last_ids, all_ids]
+    trial_ids = [first_ids, last_ids, reverse(last_ids), reverse(all_ids)]
+
+    # MFIE and EFIE operators on BC x RT; touching element pairs are
+    # integrated on the children of the trial element, as on the CPU.
+    for operator in (Maxwell3D.doublelayer(wavenumber=1.0),
+        Maxwell3D.singlelayer(wavenumber=1.0))
+
+        cpu = assemble(operator, test_space, trial_space;
+            threading=:single, quadstrat=quadrature)
+        assembler = extension.gpu_blockassembler(
+            operator, test_space, trial_space; quadstrat=quadrature)
+
+        blocks = extension.gpu_batched_blockassemble(
+            assembler, test_ids, trial_ids)
+        for block in eachindex(blocks)
+            @test isapprox(blocks[block],
+                cpu[test_ids[block], trial_ids[block]];
+                atol=1.0e-10, rtol=1.0e-10)
+        end
+
+        for block in eachindex(test_ids)
+            matrix = CUDA.zeros(eltype(cpu),
+                length(test_ids[block]), length(trial_ids[block]))
+            assembler(matrix, test_ids[block], trial_ids[block])
+            @test isapprox(Array(matrix),
+                cpu[test_ids[block], trial_ids[block]];
+                atol=1.0e-10, rtol=1.0e-10)
+        end
+    end
+
+    # Sauter-Schwab integration on refined meshes is not supported yet.
+    @test_throws ArgumentError extension.gpu_blockassembler(
+        Maxwell3D.doublelayer(wavenumber=1.0), test_space, trial_space;
+        quadstrat=BEAST.DoubleNumSauterQstrat(2, 3, 2, 2, 2, 2))
+end
