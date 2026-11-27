@@ -127,9 +127,12 @@ function buffachristiansen(Γ, γ=mesh(coordtype(Γ),1,3); ibscaled=false, sort=
 
     vtof, vton = vertextocellmap(fine)
     jct_pred = overlap_gpredicate(γ)
-    bcs, k = Vector{Vector{Shape{T}}}(undef,length(edges)), 1
+    bcs = Vector{Vector{Shape{T}}}(undef,length(edges))
     pos = Vector{P}(undef,length(edges))
-    for (i,e) in enumerate(edges)
+    # every edge only reads `fine` and writes its own entries of `bcs` and `pos`
+    edgeptrs = collect(edges)
+    Threads.@threads for k in eachindex(edgeptrs)
+        e = edgeptrs[k]
 
         edge = CompScienceMeshes.indices(edges,e)
         ch = chart(edges, e)
@@ -142,7 +145,7 @@ function buffachristiansen(Γ, γ=mesh(coordtype(Γ),1,3); ibscaled=false, sort=
         F = vtof[v,1:n]
         supp = fine[F]
         bnd = boundary(supp)
-        bnd_nodes = skeleton(bnd,0)
+        bnd_nodes = skeleton(bnd,0; sort=:none)   # order irrelevant: only the edge midpoint is searched
         p = 0
         for bn in bnd_nodes
             node = CompScienceMeshes.indices(bnd_nodes, bn)
@@ -181,7 +184,6 @@ function buffachristiansen(Γ, γ=mesh(coordtype(Γ),1,3); ibscaled=false, sort=
         bc2 = Shape{T}[Shape(s.cellid, s.refid, -s.coeff) for s in bc2]
 
         bcs[k] = [bc1; bc2]
-        k += 1
     end
 
     return RTBasis(fine, bcs, pos)
@@ -209,7 +211,7 @@ function buildhalfbc(fine, S, v, p, onjunction, ibscaled)
     modn(i) = mod1(i,n)
 
     # sort the fine faces making up the domain
-    share_edge(i,j) = length(intersect(cells(fine)[i].indices, cells(fine)[j].indices)) == 2
+    share_edge(i,j) = count(in(cells(fine)[j].indices), cells(fine)[i].indices) == 2
     S = sortneighbors(S, share_edge)
     @assert all(0 .< S .<= numcells(fine))
 
