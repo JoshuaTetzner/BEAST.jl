@@ -131,6 +131,58 @@ end
         assemblers, test_ids, trial_ids) == unchunked
 end
 
+@testitem "GPU batched chunking preserves host destinations" tags=[:gpu] begin
+    using CUDA
+    using CompScienceMeshes
+
+    @test CUDA.functional()
+    CUDA.device!(parse(Int, get(ENV, "BEAST_GPU_DEVICE", "0")))
+    extension = Base.get_extension(BEAST, :BEASTCUDAExt)
+    mesh = meshcuboid(1.0, 1.0, 1.0, 1.0)
+    space = lagrangec0(mesh; order=1)
+    operator = Helmholtz3D.singlelayer(wavenumber=1.0)
+    quadrature = BEAST.DoubleNumSauterQstrat(2, 2, 2, 2, 2, 2)
+    reference = assemble(operator, space, space;
+        threading=:single, quadstrat=quadrature)
+    assembler = extension.gpu_blockassembler(
+        operator, space, space; quadstrat=quadrature)
+
+    # Empty blocks precede blocks that need splitting; repeated indices also
+    # exercise reuse of touching integrals between blocks and row strips.
+    test_ids = [Int[], [1, 2], collect(1:4), [4, 2, 1]]
+    trial_ids = [[1, 2], Int[], collect(1:5), [5, 2, 1]]
+    expected = [reference[rows, columns] for (rows, columns) in zip(test_ids, trial_ids)]
+    dense = [zeros(ComplexF64, size(block)) for block in expected]
+    owners = [zeros(ComplexF64, 2 * size(block, 1) + 2, 2 * size(block, 2) + 2)
+        for block in expected]
+    strided = [view(owner, 2:2:2 * size(block, 1), 2:2:2 * size(block, 2))
+        for (owner, block) in zip(owners, expected)]
+    buffers = [zeros(ComplexF64, length(block) + 4) for block in expected]
+    reshaped = [reshape(view(buffer, 3:length(block) + 2), size(block))
+        for (buffer, block) in zip(buffers, expected)]
+
+    for blocks in (dense, strided, reshaped)
+        @test extension.gpu_batched_blockassemble!(
+            blocks, assembler, test_ids, trial_ids; budget=512) === blocks
+        @test length(blocks) == length(expected)
+        for id in eachindex(blocks)
+            @test blocks[id] ≈ expected[id] atol=1e-10 rtol=1e-10
+        end
+        @test_throws ArgumentError extension.gpu_batched_blockassemble!(
+            blocks, assembler, test_ids, trial_ids; budget=0)
+    end
+    for (owner, block) in zip(owners, expected)
+        @test iszero(owner[1:2:end, :])
+        @test iszero(owner[:, 1:2:end])
+    end
+    @test all(buffer -> iszero(buffer[1:2]) && iszero(buffer[end - 1:end]), buffers)
+    allocated = extension.gpu_batched_blockassemble(
+        assembler, test_ids, trial_ids; budget=512)
+    @test allocated isa Vector{Matrix{ComplexF64}}
+    @test all(id -> isapprox(allocated[id], expected[id]; atol=1e-10, rtol=1e-10),
+        eachindex(expected))
+end
+
 @testitem "GPU batched far block assembly vs CPU" tags=[:gpu] begin
     using CUDA
     using CompScienceMeshes

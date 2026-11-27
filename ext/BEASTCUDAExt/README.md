@@ -15,7 +15,8 @@ ext = Base.get_extension(BEAST, :BEASTCUDAExt)
 - `ext.gpu_blockassembler(...)` creates a reusable assembler for individual
   dense matrix blocks.
 - `ext.gpu_batched_blockassemble(...)` assembles several blocks together. Its
-  `budget` keyword limits the intermediate staging memory.
+  `budget` keyword controls chunk staging; oversized host blocks are split
+  into row strips.
 - `ext.gpu_batched_blockassemble!(...)` also accepts transposed views of GPU
   buffers, writing the transposed blocks on-device without conjugation.
 - `ext.gpu_blockassemblers(...; devices)` creates the per-device assemblers for
@@ -26,10 +27,15 @@ transposed and strided views. Assembler setup uploads geometry and shape values
 without constructing the unused global sparse assembly matrix. Matching test and
 trial spaces share device geometry, and matching quadrature rules share shape data.
 Large host scatter batches use CPU tasks; smaller batches remain serial.
+Touching element pairs are integrated once across the batch and their results
+are reused across blocks and chunks. Their shared integral table is additional
+to the per-chunk staging memory. In-place calls return the original destination
+collection, including when host matrices or views need splitting.
 
 The GPU results are tested against CPU assembly for Helmholtz and Maxwell
 single-layer operators with Lagrange, Raviart-Thomas, and
-Buffa-Christiansen spaces. Supported quadrature strategies are
+Buffa-Christiansen spaces, and for Maxwell double-layer assembly with
+Buffa-Christiansen test and Raviart-Thomas trial spaces. Supported quadrature strategies are
 `DoubleNumSauterQstrat` and `DoubleNumQStrat`.
 
 See [`examples/gpu_assemble.jl`](../../examples/gpu_assemble.jl) and
@@ -38,8 +44,9 @@ See [`examples/gpu_assemble.jl`](../../examples/gpu_assemble.jl) and
 ## Current limitations
 
 - Only three-dimensional triangular surface meshes are supported.
-- GPU assembly does not yet support test and trial meshes in a refinement
-  relation. Separate nonintersecting meshes are supported.
+- A test mesh refining the trial mesh is supported, including BC x RT assembly.
+  A trial mesh refining the test mesh is not supported.
+  Separate nonintersecting meshes are supported.
 - The default Wilton-Sauter quadrature strategy is not implemented on the GPU,
   so a supported strategy must be selected explicitly.
 - CUDA is the only GPU backend. 
